@@ -29,28 +29,76 @@ EXTRA_SSH = [
 ]
 
 
+TRACE_FILE = "/tmp/ray_network_failure_trace.log"
+
+
 def iptables_cmd(self_ip: str, seconds: int) -> str:
+    # All rules run in one root shell started before the node is cut off. A
+    # separate sudo per rule ran while the node was cut off and could block on
+    # the network, stretching the outage far past `seconds`.
+    # [replay] The command first prints this node's trace from its previous
+    # round, then records step timestamps and two probes for this round.
     return f"""\
-nohup setsid bash -lc '
-  sudo iptables -w -A INPUT  -p tcp --dport 22 -j ACCEPT
-  sudo iptables -w -A OUTPUT -p tcp --sport 22 -j ACCEPT
-  sudo iptables -w -A INPUT  -s 127.0.0.0/8 -d 127.0.0.0/8 -j ACCEPT
-  sudo iptables -w -A OUTPUT -s 127.0.0.0/8 -d 127.0.0.0/8 -j ACCEPT
-  sudo iptables -w -A INPUT  -s {self_ip} -d {self_ip} -j ACCEPT
-  sudo iptables -w -A OUTPUT -s {self_ip} -d {self_ip} -j ACCEPT
-  sudo iptables -w -A INPUT  -j DROP
-  sudo iptables -w -A OUTPUT -j DROP
+cat {TRACE_FILE} 2>/dev/null
+nohup setsid sudo -n bash -c '
+  trace() {{ echo "$1 $(date +%s.%N)" >> {TRACE_FILE}; }}
+  : > {TRACE_FILE}
+  trace start
+  iptables -w -A INPUT  -p tcp --dport 22 -j ACCEPT
+  iptables -w -A OUTPUT -p tcp --sport 22 -j ACCEPT
+  iptables -w -A INPUT  -s 127.0.0.0/8 -d 127.0.0.0/8 -j ACCEPT
+  iptables -w -A OUTPUT -s 127.0.0.0/8 -d 127.0.0.0/8 -j ACCEPT
+  iptables -w -A INPUT  -s {self_ip} -d {self_ip} -j ACCEPT
+  iptables -w -A OUTPUT -s {self_ip} -d {self_ip} -j ACCEPT
+  iptables -w -A INPUT  -j DROP
+  iptables -w -A OUTPUT -j DROP
+  trace blocked
+  ( s=$(date +%s.%N); sudo -n true; rc=$?; echo "sudo_probe $s $(date +%s.%N) rc=$rc" >> {TRACE_FILE} ) &
+  ( s=$(date +%s.%N); getent hosts "$(hostname)" >/dev/null; rc=$?; echo "getent_probe $s $(date +%s.%N) rc=$rc" >> {TRACE_FILE} ) &
   sleep {seconds}
-  sudo iptables -w -D OUTPUT -j DROP
-  sudo iptables -w -D INPUT  -j DROP
-  sudo iptables -w -D OUTPUT -s {self_ip} -d {self_ip} -j ACCEPT
-  sudo iptables -w -D INPUT  -s {self_ip} -d {self_ip} -j ACCEPT
-  sudo iptables -w -D OUTPUT -s 127.0.0.0/8 -d 127.0.0.0/8 -j ACCEPT
-  sudo iptables -w -D INPUT  -s 127.0.0.0/8 -d 127.0.0.0/8 -j ACCEPT
-  sudo iptables -w -D OUTPUT -p tcp --sport 22 -j ACCEPT
-  sudo iptables -w -D INPUT  -p tcp --dport 22 -j ACCEPT
+  trace unblocking
+  iptables -w -D OUTPUT -j DROP
+  iptables -w -D INPUT  -j DROP
+  trace unblocked
+  iptables -w -D OUTPUT -s {self_ip} -d {self_ip} -j ACCEPT
+  iptables -w -D INPUT  -s {self_ip} -d {self_ip} -j ACCEPT
+  iptables -w -D OUTPUT -s 127.0.0.0/8 -d 127.0.0.0/8 -j ACCEPT
+  iptables -w -D INPUT  -s 127.0.0.0/8 -d 127.0.0.0/8 -j ACCEPT
+  iptables -w -D OUTPUT -p tcp --sport 22 -j ACCEPT
+  iptables -w -D INPUT  -p tcp --dport 22 -j ACCEPT
+  trace done
 ' &>/dev/null &
 """
+
+
+def summarize_trace(trace: str) -> str:
+    """[replay] Summarize a node's trace from its previous round."""
+    marks = {}
+    probes = []
+    for line in trace.splitlines():
+        parts = line.split()
+        try:
+            if len(parts) == 2:
+                marks[parts[0]] = float(parts[1])
+            elif len(parts) >= 3 and parts[0].endswith("_probe"):
+                rc = f" {parts[3]}" if len(parts) > 3 else ""
+                probes.append(
+                    f"{parts[0]}={float(parts[2]) - float(parts[1]):.1f}s{rc}"
+                )
+        except ValueError:
+            continue
+
+    def span(begin: str, end: str) -> str:
+        if begin in marks and end in marks:
+            return f"{marks[end] - marks[begin]:.1f}s"
+        return "?"
+
+    return (
+        f"cut_off={span('blocked', 'unblocked')} "
+        f"setup={span('start', 'blocked')} "
+        f"unblock={span('unblocking', 'unblocked')} "
+        f"total={span('start', 'done')} " + " ".join(probes)
+    )
 
 
 def ssh_run(ip: str, cmd: str) -> tuple[bool, str]:
@@ -103,6 +151,7 @@ def simulate_cross_az_network_failure(seconds: int):
 
     print(f"\nTriggering {seconds}s of transient network failure...")
     successes, failures = [], {}
+    previous_traces = {}
 
     with ThreadPoolExecutor(max_workers=PARALLEL) as ex:
         futs = {ex.submit(ssh_run, ip, cmds[ip]): ip for ip in affected}
@@ -112,6 +161,8 @@ def simulate_cross_az_network_failure(seconds: int):
                 ok, msg = fut.result()
                 if ok:
                     successes.append(ip)
+                    if msg:
+                        previous_traces[ip] = msg
                 else:
                     failures[ip] = msg
             except Exception as e:
@@ -123,6 +174,8 @@ def simulate_cross_az_network_failure(seconds: int):
     if failures:
         for ip, msg in list(failures.items()):
             print(f"  {ip}: {msg}")
+    for ip, trace in sorted(previous_traces.items()):
+        print(f"  [replay] previous round on {ip}: {summarize_trace(trace)}")
 
 
 def network_failure_loop(interval, network_failure_duration):
