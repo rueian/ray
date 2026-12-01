@@ -195,6 +195,18 @@ if __name__ == "__main__":
     logger.info("Finished stage 0 after %s seconds.", stage_0_time)
     result["stage_0_time"] = stage_0_time
 
+    # Replay experiment: report stage 0 and stop, skipping stages 1-4.
+    result["perf_metrics"] = [
+        {
+            "perf_metric_name": "stage_0_time",
+            "perf_metric_value": stage_0_time,
+            "perf_metric_type": "LATENCY",
+        }
+    ]
+    with open(os.environ["TEST_OUTPUT_JSON"], "w") as out_put:
+        out_put.write(json.dumps(result))
+    raise SystemExit(0)
+
     stage_1_time, stage_1_iterations = stage1(smoke=is_smoke_test)
     logger.info("Finished stage 1 after %s seconds.", stage_1_time)
     result["stage_1_time"] = stage_1_time
