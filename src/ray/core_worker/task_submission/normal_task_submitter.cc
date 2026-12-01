@@ -21,6 +21,7 @@
 #include <utility>
 #include <vector>
 
+#include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
 #include "ray/asio/asio_util.h"
 #include "ray/common/lease/lease_spec.h"
@@ -271,6 +272,21 @@ void NormalTaskSubmitter::RequestNewWorkerIfNeeded(const SchedulingKey &scheduli
   if (scheduling_key_entry.pending_lease_requests.size() >=
       kMaxPendingLeaseRequestsPerSchedulingCategory) {
     size_t backlog_size = scheduling_key_entry.BacklogSize();
+    // [lease-trace] List where each pending lease request went and how long it waited.
+    const int64_t now_ms = clock_.SteadyNowMillis();
+    std::string pending_summary;
+    for (const std::pair<const LeaseID, PendingLeaseRequest> &entry :
+         scheduling_key_entry.pending_lease_requests) {
+      absl::StrAppend(&pending_summary,
+                      " [",
+                      entry.first.Hex(),
+                      " raylet=",
+                      entry.second.raylet_address.ip_address(),
+                      " age_ms=",
+                      now_ms - entry.second.request_time_ms,
+                      entry.second.cancel_requested ? " cancel_requested" : "",
+                      "]");
+    }
     RAY_LOG_EVERY_MS(WARNING, 10000)
         << "Task submission is being throttled: pending lease requests ("
         << scheduling_key_entry.pending_lease_requests.size() << ") reached limit ("
@@ -278,7 +294,8 @@ void NormalTaskSubmitter::RequestNewWorkerIfNeeded(const SchedulingKey &scheduli
         << " tasks waiting for lease requests. "
         << "This especially affects workloads submitting many tasks of the same type "
            "to a cluster with few nodes but many cores per node. "
-        << "Consider increasing RAY_max_pending_lease_requests_per_scheduling_category.";
+        << "Consider increasing RAY_max_pending_lease_requests_per_scheduling_category."
+        << " [lease-trace] Pending lease requests:" << pending_summary;
     RAY_LOG(DEBUG) << "Exceeding the pending request limit "
                    << kMaxPendingLeaseRequestsPerSchedulingCategory;
     return;
@@ -349,6 +366,27 @@ void NormalTaskSubmitter::RequestNewWorkerIfNeeded(const SchedulingKey &scheduli
           auto &sched_entry = scheduling_key_entries_[scheduling_key];
           auto raylet_lease_client =
               raylet_client_pool_->GetOrConnectByAddress(raylet_address);
+          // [lease-trace] Log lease requests that took long to resolve.
+          absl::flat_hash_map<LeaseID, PendingLeaseRequest>::iterator pending_it =
+              sched_entry.pending_lease_requests.find(lease_id);
+          if (pending_it != sched_entry.pending_lease_requests.end()) {
+            const int64_t waited_ms =
+                clock_.SteadyNowMillis() - pending_it->second.request_time_ms;
+            if (waited_ms >= 5000) {
+              RAY_LOG(WARNING)
+                  << "[lease-trace] Lease request " << lease_id << " for "
+                  << function_or_actor_name << " to raylet "
+                  << raylet_address.ip_address() << " resolved after " << waited_ms
+                  << " ms: status=" << status.ToString()
+                  << " spillback=" << is_spillback
+                  << " cancel_requested=" << pending_it->second.cancel_requested
+                  << " granted=" << !reply.worker_address().node_id().empty()
+                  << " redirected="
+                  << !reply.retry_at_raylet_address().node_id().empty()
+                  << " rejected=" << reply.rejected()
+                  << " canceled=" << reply.canceled();
+            }
+          }
           sched_entry.pending_lease_requests.erase(lease_id);
 
           if (status.ok()) {
@@ -494,8 +532,10 @@ void NormalTaskSubmitter::RequestNewWorkerIfNeeded(const SchedulingKey &scheduli
           tasks_to_fail.pop_front();
         }
       });
-  scheduling_key_entry.pending_lease_requests.emplace(
-      lease_id, PendingLeaseRequest{*raylet_address});
+  PendingLeaseRequest pending_lease_request{*raylet_address};
+  pending_lease_request.request_time_ms = clock_.SteadyNowMillis();
+  scheduling_key_entry.pending_lease_requests.emplace(lease_id,
+                                                      std::move(pending_lease_request));
 
   // Lease more workers if there are still pending tasks and
   // and we haven't hit the max_pending_lease_requests yet.

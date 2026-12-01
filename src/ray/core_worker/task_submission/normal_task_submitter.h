@@ -310,6 +310,8 @@ class NormalTaskSubmitter {
     rpc::Address raylet_address;
     /// Whether a CancelWorkerLease has already been sent for this lease.
     bool cancel_requested = false;
+    /// [lease-trace] Steady-clock time when the lease was requested.
+    int64_t request_time_ms = 0;
   };
 
   struct SchedulingKeyEntry {

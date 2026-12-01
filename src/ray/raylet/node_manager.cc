@@ -1886,8 +1886,10 @@ void NodeManager::HandleRequestWorkerLease(rpc::RequestWorkerLeaseRequest reques
   // already leased worker to use
   if (leased_workers_.contains(lease_id)) {
     const auto &worker = leased_workers_[lease_id];
-    RAY_LOG(DEBUG) << "Lease " << lease_id
-                   << " is already granted with worker: " << worker->WorkerId();
+    RAY_LOG(WARNING) << "[lease-trace] Retried RequestWorkerLease " << lease_id
+                     << " from "
+                     << request.lease_spec().caller_address().ip_address()
+                     << " is already granted with worker " << worker->WorkerId();
     reply->set_worker_pid(worker->GetProcess().GetId());
     reply->mutable_worker_address()->set_ip_address(worker->IpAddress());
     reply->mutable_worker_address()->set_port(worker->Port());
@@ -1899,6 +1901,9 @@ void NodeManager::HandleRequestWorkerLease(rpc::RequestWorkerLeaseRequest reques
   // Reject leases that were already cancelled (e.g. CancelWorkerLease arrived
   // before this RequestWorkerLease due to message reordering).
   if (cancelled_lease_tombstones_.contains(lease_id)) {
+    RAY_LOG(WARNING) << "[lease-trace] RequestWorkerLease " << lease_id << " from "
+                     << request.lease_spec().caller_address().ip_address()
+                     << " arrived after its cancellation";
     reply->set_canceled(true);
     reply->set_failure_type(rpc::RequestWorkerLeaseReply::SCHEDULING_CANCELLED_INTENDED);
     reply->set_scheduling_failure_message(
@@ -1931,18 +1936,41 @@ void NodeManager::HandleRequestWorkerLease(rpc::RequestWorkerLeaseRequest reques
     actor_id = lease.GetLeaseSpecification().ActorId();
   }
 
+  // [lease-trace] Time from receiving the request to sending its reply.
+  const int64_t received_ms = clock_.SteadyNowMillis();
+  const std::string caller_ip =
+      lease.GetLeaseSpecification().CallerAddress().ip_address();
   auto send_reply_callback_wrapper =
-      [this, is_actor_creation_task, reply, send_reply_callback](
+      [this,
+       is_actor_creation_task,
+       reply,
+       send_reply_callback,
+       lease_id,
+       received_ms,
+       caller_ip](
           Status status, std::function<void()> success, std::function<void()> failure) {
         if (reply->rejected() && is_actor_creation_task) {
           auto resources_data = reply->mutable_resources_data();
           resources_data->set_node_id(self_node_id_.Binary());
+        }
+        const int64_t queued_ms = clock_.SteadyNowMillis() - received_ms;
+        if (queued_ms >= 5000) {
+          RAY_LOG(WARNING) << "[lease-trace] Replying to RequestWorkerLease " << lease_id
+                           << " from " << caller_ip << " after " << queued_ms
+                           << " ms: granted=" << !reply->worker_address().node_id().empty()
+                           << " redirected="
+                           << !reply->retry_at_raylet_address().node_id().empty()
+                           << " rejected=" << reply->rejected()
+                           << " canceled=" << reply->canceled();
         }
         send_reply_callback(status, std::move(success), std::move(failure));
       };
 
   if (cluster_lease_manager_.IsLeaseQueued(
           lease.GetLeaseSpecification().GetSchedulingClass(), lease_id)) {
+    RAY_LOG(WARNING) << "[lease-trace] Retried RequestWorkerLease " << lease_id
+                     << " from " << caller_ip
+                     << " is still queued in the cluster lease manager";
     RAY_CHECK(cluster_lease_manager_.AddReplyCallback(
         lease.GetLeaseSpecification().GetSchedulingClass(),
         lease_id,
@@ -1953,6 +1981,9 @@ void NodeManager::HandleRequestWorkerLease(rpc::RequestWorkerLeaseRequest reques
 
   if (local_lease_manager_.IsLeaseQueued(
           lease.GetLeaseSpecification().GetSchedulingClass(), lease_id)) {
+    RAY_LOG(WARNING) << "[lease-trace] Retried RequestWorkerLease " << lease_id
+                     << " from " << caller_ip
+                     << " is still queued in the local lease manager";
     RAY_CHECK(local_lease_manager_.AddReplyCallback(
         lease.GetLeaseSpecification().GetSchedulingClass(),
         lease_id,

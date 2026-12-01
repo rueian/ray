@@ -220,6 +220,8 @@ class RetryableGrpcClient : public std::enable_shared_from_this<RetryableGrpcCli
   // unavailability and server_unavailable_timeout_callback_
   // will be called.
   std::optional<absl::Time> server_unavailable_timeout_time_;
+  // [lease-trace] When the first currently queued request was queued.
+  absl::Time unavailable_since_ = absl::InfinitePast();
 
   // Key is when the request will timeout and value is the request.
   // This is only accessed in the io context thread and the destructor so

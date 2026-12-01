@@ -88,7 +88,8 @@ void RetryableGrpcClient::CheckChannelStatus(bool reset_timer) {
                               server_reconnect_timeout_base_seconds_ * 1000,
                               server_reconnect_timeout_max_seconds_ * 1000) /
                               1000
-                       << " seconds";
+                       << " seconds [lease-trace] channel_state=" << status
+                       << " queued_requests=" << pending_requests_.size();
       server_unavailable_timeout_callback_();
       // Reset the unavailable timeout.
       attempt_number_++;
@@ -113,6 +114,14 @@ void RetryableGrpcClient::CheckChannelStatus(bool reset_timer) {
   case GRPC_CHANNEL_READY:
   case GRPC_CHANNEL_IDLE: {
     server_unavailable_timeout_time_ = std::nullopt;
+    // [lease-trace] Log how long requests waited for the server to come back.
+    const int64_t unavailable_ms = absl::ToInt64Milliseconds(now - unavailable_since_);
+    if (unavailable_ms >= 5000) {
+      RAY_LOG(WARNING) << "[lease-trace] " << server_name_
+                       << " is available again after " << unavailable_ms
+                       << " ms, resending " << pending_requests_.size()
+                       << " queued requests, channel_state=" << status;
+    }
     // Retry the ones queued.
     while (!pending_requests_.empty()) {
       pending_requests_.begin()->second->CallMethod();
@@ -166,6 +175,7 @@ void RetryableGrpcClient::Retry(std::shared_ptr<RetryableGrpcRequest> request) {
   pending_requests_.emplace(timeout, std::move(request));
   if (!server_unavailable_timeout_time_.has_value()) {
     // First request to retry.
+    unavailable_since_ = now;
     server_unavailable_timeout_time_ =
         now + absl::Seconds(server_reconnect_timeout_base_seconds_);
     SetupCheckTimer();
