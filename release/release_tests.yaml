@@ -1691,6 +1691,14 @@
 
   variations:
     - __suffix__: aws
+    - __suffix__: aws_no_uvloop
+      frequency: manual
+      cluster:
+        byod:
+          runtime_env:
+            RAY_USE_UVLOOP: "0"
+      run:
+        script: python workloads/microbenchmarks.py --run-http --run-latency
     - __suffix__: gce
       env: gce
       frequency: manual

@@ -14,6 +14,7 @@ from functools import partial
 import json
 import logging
 
+import aiohttp
 import grpc
 import pandas as pd
 import requests
@@ -273,6 +274,25 @@ async def _main(
                 )
                 perf_metrics.extend(convert_latencies_to_perf_metrics(name, latencies))
                 await serve.shutdown_async()
+
+            # The same requests as "http", one at a time over one kept-alive connection.
+            serve.run(Noop.bind())
+            url = get_application_url(use_localhost=True)
+            async with aiohttp.ClientSession(
+                connector=aiohttp.TCPConnector(limit=1), raise_for_status=True
+            ) as client:
+
+                async def kept_alive_request():
+                    async with client.get(url) as response:
+                        await response.read()
+
+                latencies = await run_latency_benchmark(
+                    kept_alive_request, num_requests=NUM_REQUESTS
+                )
+            perf_metrics.extend(
+                convert_latencies_to_perf_metrics("http_kept_alive", latencies)
+            )
+            await serve.shutdown_async()
 
         if run_throughput:
             # Microbenchmark: HTTP throughput
