@@ -1691,6 +1691,10 @@
 
   variations:
     - __suffix__: aws
+    - __suffix__: aws_http_streaming
+      frequency: manual
+      run:
+        script: python workloads/microbenchmarks.py --run-http --run-streaming
     - __suffix__: gce
       env: gce
       frequency: manual
