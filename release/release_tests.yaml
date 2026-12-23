@@ -1691,6 +1691,15 @@
 
   variations:
     - __suffix__: aws
+    - __suffix__: aws_grpc_transport
+      frequency: manual
+      cluster:
+        byod:
+          runtime_env:
+            RAY_SERVE_USE_GRPC_BY_DEFAULT: "1"
+            RAY_SERVE_REPLICA_GRPC_MAX_MESSAGE_LENGTH: "10500000"
+      run:
+        script: python workloads/microbenchmarks.py --run-handle --run-latency --run-throughput
     - __suffix__: gce
       env: gce
       frequency: manual
