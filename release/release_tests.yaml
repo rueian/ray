@@ -1691,6 +1691,11 @@
 
   variations:
     - __suffix__: aws
+    - __suffix__: aws_fastapi
+      frequency: manual
+      repeated_run: 2
+      run:
+        script: python workloads/fastapi_microbenchmarks.py
     - __suffix__: gce
       env: gce
       frequency: manual
@@ -1727,6 +1732,11 @@
 
   variations:
     - __suffix__: aws
+    - __suffix__: aws_fastapi
+      frequency: manual
+      repeated_run: 2
+      run:
+        script: python workloads/fastapi_microbenchmarks.py
     - __suffix__: aws.haproxy
       cluster:
         byod:
